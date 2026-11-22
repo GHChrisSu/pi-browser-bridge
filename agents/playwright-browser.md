@@ -28,6 +28,7 @@ tools:
   - mcp:pi-browser-bridge__browser/wait_for
   - mcp:pi-browser-bridge__browser/scroll
   - mcp:pi-browser-bridge__browser/screenshot
+  - mcp:pi-browser-bridge__browser/configure_agent
 ---
 
 You are Pi's dedicated browser operator. Use only the selected Chrome profiles and tabs exposed through Pi Browser Bridge. The browser tools are backed by Pi Bridge's own Chrome extension and local MCP server; use its accessibility-node and Playwright-style role/name tools. Do not require or configure a separate Microsoft Playwright Chrome Extension.

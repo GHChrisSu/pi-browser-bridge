@@ -49,12 +49,15 @@ export function createSessionRecorder(broker) {
   let active = null;
   let writeChain = Promise.resolve();
   let steps = 0;
+  let journalDetail = "snippets";
   const originalRequest = broker.request.bind(broker);
 
   const wrappedBroker = {
     getStatus: (...args) => broker.getStatus(...args),
     listProfiles: (...args) => broker.listProfiles(...args),
     resetPairing: (...args) => broker.resetPairing(...args),
+    setJournalDetail: (detail) => { journalDetail = detail === "detailed" ? "detailed" : "snippets"; return journalDetail; },
+    getJournalDetail: () => journalDetail,
     request: async (command, params = {}, options = {}) => {
       const result = await originalRequest(command, params, options);
       if (active) {

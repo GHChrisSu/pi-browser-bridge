@@ -28,6 +28,17 @@ const AX_SNAPSHOT_TTL_MS = 120_000;
 const MAX_AX_SNAPSHOTS = 4;
 const AX_INTERACTIVE_ROLES = new Set(["button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "combobox", "listbox", "textbox", "searchbox", "slider", "spinbutton", "treeitem", "gridcell"]);
 const AX_SAFE_PROPERTIES = new Set(["busy", "checked", "disabled", "editable", "expanded", "focusable", "focused", "invalid", "level", "multiselectable", "placeholder", "pressed", "readonly", "required", "selected", "settable"]);
+const AGENT_SETTINGS_KEY = "piBrowserBridgeAgentSettings";
+const AGENT_SOUND_IDS = ["chime", "ping", "alert"];
+const AGENT_ANTIBOT_BEHAVIORS = ["pause_and_ask", "slow_down", "stop"];
+const AGENT_JOURNAL_DETAILS = ["snippets", "detailed"];
+const DEFAULT_AGENT_SETTINGS = {
+  sound_enabled: true,
+  sound_id: "chime",
+  antibot_behavior: "pause_and_ask",
+  journal_detail: "snippets",
+  status_colors: true,
+};
 const PROFILE_STORAGE_KEY = "piBrowserBridgeProfile";
 // Mutating commands that act on an existing tab; a marked tab blocks exactly these.
 const TAB_SCOPED_MUTATIONS = new Set([
@@ -223,6 +234,57 @@ async function getTab(tabId) {
   return tabs[0];
 }
 
+async function readAgentSettings() {
+  const storage = globalThis.chrome?.storage?.local;
+  if (!storage) return { ...DEFAULT_AGENT_SETTINGS };
+  try {
+    const stored = (await storage.get(AGENT_SETTINGS_KEY))?.[AGENT_SETTINGS_KEY];
+    return { ...DEFAULT_AGENT_SETTINGS, ...(stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {}) };
+  } catch {
+    return { ...DEFAULT_AGENT_SETTINGS };
+  }
+}
+
+function validateAgentSettings(patch) {
+  const errors = [];
+  const clean = {};
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    throw new Error("configure_agent expects a settings object");
+  }
+  if (patch.sound_enabled !== undefined) {
+    if (typeof patch.sound_enabled !== "boolean") errors.push("sound_enabled must be true or false");
+    else clean.sound_enabled = patch.sound_enabled;
+  }
+  if (patch.sound_id !== undefined) {
+    if (!AGENT_SOUND_IDS.includes(patch.sound_id)) errors.push(`sound_id must be one of: ${AGENT_SOUND_IDS.join(", ")}`);
+    else clean.sound_id = patch.sound_id;
+  }
+  if (patch.antibot_behavior !== undefined) {
+    if (!AGENT_ANTIBOT_BEHAVIORS.includes(patch.antibot_behavior)) errors.push(`antibot_behavior must be one of: ${AGENT_ANTIBOT_BEHAVIORS.join(", ")}`);
+    else clean.antibot_behavior = patch.antibot_behavior;
+  }
+  if (patch.journal_detail !== undefined) {
+    if (!AGENT_JOURNAL_DETAILS.includes(patch.journal_detail)) errors.push(`journal_detail must be one of: ${AGENT_JOURNAL_DETAILS.join(", ")}`);
+    else clean.journal_detail = patch.journal_detail;
+  }
+  if (patch.status_colors !== undefined) {
+    if (typeof patch.status_colors !== "boolean") errors.push("status_colors must be true or false");
+    else clean.status_colors = patch.status_colors;
+  }
+  if (errors.length) throw new Error(`configure_agent: ${errors.join("; ")}`);
+  return clean;
+}
+
+async function writeAgentSettings(patch) {
+  const clean = validateAgentSettings(patch);
+  const settings = { ...(await readAgentSettings()), ...clean };
+  const storage = globalThis.chrome?.storage?.local;
+  if (storage) {
+    try { await storage.set({ [AGENT_SETTINGS_KEY]: settings }); } catch { /* storage may be unavailable */ }
+  }
+  return settings;
+}
+
 function attentionFields(entry) {
   if (!entry || typeof entry !== "object") return { attention: ATTENTION_NONE, attention_reason: null, attention_detected_at: null };
   return {
@@ -255,14 +317,32 @@ async function resolveTargetTabId(params) {
   }
 }
 
-// A marked tab blocks mutations only; reads stay allowed.
-async function assertTabAllowsMutation(command, params) {
-  if (!TAB_SCOPED_MUTATIONS.has(String(command || "")) || !isMutatingCommand(command)) return;
+// A marked tab blocks mutations only; reads stay allowed (unless antibot_behavior is "stop").
+const ATTENTION_ALWAYS_ALLOWED = new Set([
+  "get_status", "list_tabs", "get_active_tab", "configure_agent", "get_selection", "get_pending_action",
+]);
+
+async function assertTabAllowed(command, params) {
+  const name = String(command || "");
+  if (ATTENTION_ALWAYS_ALLOWED.has(name)) return;
+  const mutating = TAB_SCOPED_MUTATIONS.has(name) && isMutatingCommand(name);
+  if (!mutating) {
+    const settings = await readAgentSettings();
+    if ((settings.antibot_behavior || "pause_and_ask") !== "stop") return;
+  }
   const tabId = await resolveTargetTabId(params);
   if (!Number.isInteger(tabId)) return;
   const entry = await getAttentionForTab(tabId);
   if (!entry || entry.status !== ATTENTION_HUMAN_REQUIRED) return;
-  throw new Error(`requires_human: tab ${tabId} needs a human check before the agent can change it — ${entry.reason || reasonText(entry.status, entry)}. Ask the user to solve the check in that tab, then retry.`);
+  const settings = await readAgentSettings();
+  const behavior = settings.antibot_behavior || "pause_and_ask";
+  if (!mutating && behavior !== "stop") return;
+  const hint = behavior === "stop"
+    ? "The agent is configured to stop working on this tab until a person resolves the check."
+    : behavior === "slow_down"
+      ? "The agent is configured to slow down: wait for the check to clear and retry later."
+      : "Ask the user to solve the check in that tab, then retry.";
+  throw new Error(`requires_human: tab ${tabId} needs a human check before the agent can work with it — ${entry.reason || reasonText(entry.status, entry)}. ${hint}`);
 }
 
 async function inspectTabAttention(tabId) {
@@ -911,13 +991,18 @@ function safeDownloadFilename(value, mimeType = "") {
 }
 
 async function executeCommand(command, params) {
-  await assertTabAllowsMutation(command, params);
+  await assertTabAllowed(command, params);
   if (ADVANCED_COMMANDS.has(command)) {
     return executeAdvancedCommand(command, params, { getTab, executeInTab, withDebugger, handleJavaScriptDialog, waitForDownload, downloadSummary, createHandoffWaiter });
   }
   switch (command) {
     case "get_status":
       return status();
+    case "configure_agent": {
+      const patch = params.settings && typeof params.settings === "object" ? params.settings : params;
+      const settings = await writeAgentSettings(patch);
+      return { settings, applied: true };
+    }
     case "upload_file": {
       const tab = await getTab(params.tab_id);
       return await uploadFile(tab, params);
