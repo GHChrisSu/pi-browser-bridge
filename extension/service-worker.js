@@ -36,6 +36,10 @@ const AX_SNAPSHOT_TTL_MS = 120_000;
 const MAX_AX_SNAPSHOTS = 4;
 const AX_INTERACTIVE_ROLES = new Set(["button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "combobox", "listbox", "textbox", "searchbox", "slider", "spinbutton", "treeitem", "gridcell"]);
 const AX_SAFE_PROPERTIES = new Set(["busy", "checked", "disabled", "editable", "expanded", "focusable", "focused", "invalid", "level", "multiselectable", "placeholder", "pressed", "readonly", "required", "selected", "settable"]);
+const QUICK_ACTION_MENU_ITEMS = [
+  { id: "pi-bridge-explain", title: "Explain selection with Pi", action: "explain" },
+  { id: "pi-bridge-translate", title: "Translate selection with Pi", action: "translate" },
+];
 const AGENT_SETTINGS_KEY = "piBrowserBridgeAgentSettings";
 const SELECTION_STORAGE_KEY = "piBrowserBridgeSelection";
 const QUICK_ACTIONS_STORAGE_KEY = "piBrowserBridgeQuickActions";
@@ -293,6 +297,50 @@ async function writeAgentSettings(patch) {
     try { await storage.set({ [AGENT_SETTINGS_KEY]: settings }); } catch { /* storage may be unavailable */ }
   }
   return settings;
+}
+
+async function showQuickActionHint(text) {
+  try {
+    await chrome.action.setBadgeBackgroundColor({ color: "#ef6c00" });
+    await chrome.action.setBadgeText({ text: "…" });
+    await chrome.action.setTitle({ title: text });
+    setTimeout(() => { void updateQuickActionBadge(); }, 3_000);
+  } catch {
+    // The action API may be unavailable in some Chrome builds.
+  }
+}
+
+async function installQuickActionMenus() {
+  if (!globalThis.chrome?.contextMenus) return;
+  try {
+    await chrome.contextMenus.removeAll();
+    for (const item of QUICK_ACTION_MENU_ITEMS) {
+      chrome.contextMenus.create({ id: item.id, title: item.title, contexts: ["selection"] });
+    }
+  } catch {
+    // Chrome refuses duplicate menu ids; removing all items first avoids that.
+  }
+}
+
+async function handleQuickActionMenu(info, tab) {
+  const item = QUICK_ACTION_MENU_ITEMS.find((candidate) => candidate.id === info?.menuItemId);
+  if (!item) return;
+  const text = String(info.selectionText || "").trim();
+  const tabId = Number.isInteger(tab?.id) ? tab.id : null;
+  if (!text || !Number.isInteger(tabId)) {
+    await showQuickActionHint("Pi Bridge: select some text first");
+    return;
+  }
+  const state = await readQueueState();
+  const next = pushAction(state, {
+    action: item.action,
+    text,
+    tab_id: tabId,
+    url: String(tab?.url || info.pageUrl || "").slice(0, 2_048),
+  });
+  await writeQueueState(next);
+  await updateQuickActionBadge();
+  emitExtensionEvent({ kind: "action", event: "queued", tab_id: tabId, action: item.action, note: "The user requested a quick action from the Chrome context menu." });
 }
 
 async function readStoredMap(key) {
@@ -1747,7 +1795,17 @@ chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === RECONNECT_ALARM) connect();
 });
-chrome.runtime.onInstalled.addListener(connect);
-chrome.runtime.onStartup.addListener(connect);
+if (globalThis.chrome?.contextMenus?.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => { void handleQuickActionMenu(info, tab); });
+}
+chrome.runtime.onInstalled.addListener(() => {
+  connect();
+  void installQuickActionMenus();
+});
+chrome.runtime.onStartup.addListener(() => {
+  connect();
+  void installQuickActionMenus();
+});
 initAdvancedCapabilities();
+void installQuickActionMenus();
 connect();
