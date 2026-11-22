@@ -26,6 +26,9 @@ const DIRECT_BROWSER_TOOLS = [
   "wait_for",
   "scroll",
   "screenshot",
+  "configure_agent",
+  "get_selection",
+  "get_pending_action",
 ];
 
 const CONFIRMATION_TOOLS = new Set(["clipboard", "network_rules", "handle_dialogs", "get_storage", "set_storage", "http_request", "set_geolocation", "session_fixture", "cookie_audit", "http_auth", "save_page", "session_record", "screencast", "lighthouse", "heap_snapshot"]);
