@@ -11,6 +11,14 @@ import {
   setAttentionForTab,
   statusFor,
 } from "./attention.js";
+import {
+  MAX_SELECTION_CHARS,
+  createQueueState,
+  isStale,
+  normalizeSelection,
+  pushAction,
+  takeAction,
+} from "./quick-actions.js";
 
 const BRIDGE_URL = "ws://127.0.0.1:43177/bridge";
 const RECONNECT_ALARM = "pi-browser-bridge-reconnect";
@@ -29,6 +37,8 @@ const MAX_AX_SNAPSHOTS = 4;
 const AX_INTERACTIVE_ROLES = new Set(["button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "combobox", "listbox", "textbox", "searchbox", "slider", "spinbutton", "treeitem", "gridcell"]);
 const AX_SAFE_PROPERTIES = new Set(["busy", "checked", "disabled", "editable", "expanded", "focusable", "focused", "invalid", "level", "multiselectable", "placeholder", "pressed", "readonly", "required", "selected", "settable"]);
 const AGENT_SETTINGS_KEY = "piBrowserBridgeAgentSettings";
+const SELECTION_STORAGE_KEY = "piBrowserBridgeSelection";
+const QUICK_ACTIONS_STORAGE_KEY = "piBrowserBridgeQuickActions";
 const AGENT_SOUND_IDS = ["chime", "ping", "alert"];
 const AGENT_ANTIBOT_BEHAVIORS = ["pause_and_ask", "slow_down", "stop"];
 const AGENT_JOURNAL_DETAILS = ["snippets", "detailed"];
@@ -283,6 +293,72 @@ async function writeAgentSettings(patch) {
     try { await storage.set({ [AGENT_SETTINGS_KEY]: settings }); } catch { /* storage may be unavailable */ }
   }
   return settings;
+}
+
+async function readStoredMap(key) {
+  const storage = globalThis.chrome?.storage?.local;
+  if (!storage) return {};
+  try {
+    const stored = (await storage.get(key))?.[key];
+    return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+  } catch {
+    return {};
+  }
+}
+
+async function storeSelection(tabId, selection) {
+  if (!Number.isInteger(tabId)) return null;
+  const storage = globalThis.chrome?.storage?.local;
+  const map = await readStoredMap(SELECTION_STORAGE_KEY);
+  const normalized = normalizeSelection(selection?.text);
+  if (!normalized.text) {
+    delete map[String(tabId)];
+  } else {
+    map[String(tabId)] = {
+      text: normalized.text,
+      url: String(selection?.url || "").slice(0, 2_048),
+      captured_at: Number.isFinite(selection?.captured_at) ? selection.captured_at : Date.now(),
+      truncated: normalized.truncated,
+    };
+  }
+  if (storage) {
+    try { await storage.set({ [SELECTION_STORAGE_KEY]: map }); } catch { /* storage may be unavailable */ }
+  }
+  return map[String(tabId)] || null;
+}
+
+async function readQueueState() {
+  const storage = globalThis.chrome?.storage?.local;
+  if (!storage) return createQueueState();
+  try {
+    const stored = (await storage.get(QUICK_ACTIONS_STORAGE_KEY))?.[QUICK_ACTIONS_STORAGE_KEY];
+    if (!stored || typeof stored !== "object") return createQueueState();
+    return { ...createQueueState(), ...stored };
+  } catch {
+    return createQueueState();
+  }
+}
+
+async function writeQueueState(state) {
+  const storage = globalThis.chrome?.storage?.local;
+  if (storage) {
+    try { await storage.set({ [QUICK_ACTIONS_STORAGE_KEY]: state }); } catch { /* storage may be unavailable */ }
+  }
+  return state;
+}
+
+async function updateQuickActionBadge() {
+  const queue = await readQueueState();
+  const attentionMap = await readAttentionMap();
+  const entries = Object.values(attentionMap).filter((entry) => entry && entry.status);
+  const needsHuman = entries.some((entry) => entry.status === ATTENTION_HUMAN_REQUIRED);
+  const text = needsHuman ? "!" : entries.length ? "?" : queue?.waiting ? "•" : "";
+  try {
+    await chrome.action.setBadgeBackgroundColor({ color: needsHuman ? "#c62828" : queue?.waiting ? "#1565c0" : "#ef6c00" });
+    await chrome.action.setBadgeText({ text });
+  } catch {
+    // The action API may be unavailable in some Chrome builds.
+  }
 }
 
 function attentionFields(entry) {
@@ -1133,6 +1209,34 @@ async function executeCommand(command, params) {
       }
       return downloadSummary(await downloadPromise);
     }
+    case "get_selection": {
+      const tab = await getTab(params.tab_id);
+      const map = await readStoredMap(SELECTION_STORAGE_KEY);
+      const selection = map[String(tab.id)] || null;
+      const stale = !selection || isStale(selection, { id: tab.id, url: tab.url || "" });
+      return {
+        text: selection ? String(selection.text || "") : "",
+        tab_id: tab.id,
+        url: redactedUrl(tab.url),
+        captured_at: selection?.captured_at || null,
+        stale: Boolean(stale),
+      };
+    }
+    case "get_pending_action": {
+      const state = await readQueueState();
+      const taken = takeAction(state);
+      await writeQueueState(taken.state);
+      await updateQuickActionBadge();
+      if (!taken.action) return { action: null, state: "empty" };
+      return {
+        action: taken.action.action,
+        text: taken.action.text,
+        tab_id: taken.action.tab_id,
+        url: taken.action.url,
+        created_at: taken.action.created_at,
+        state: taken.action.state,
+      };
+    }
     case "get_active_tab": {
       const tab = await getTab(params.tab_id);
       const attention = await getAttentionForTab(tab.id);
@@ -1583,6 +1687,18 @@ async function waitForComplete(tabId, timeoutMs) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "pi-browser-bridge:selection") {
+    const tabId = sender.tab?.id;
+    if (Number.isInteger(tabId)) {
+      void storeSelection(tabId, {
+        text: String(message.text || "").slice(0, MAX_SELECTION_CHARS),
+        url: message.url,
+        captured_at: message.captured_at,
+      });
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
   if (message?.type === "pi-browser-bridge:handoff-result") {
     const pending = handoffWaiters.get(message.handoff_id);
     if (!pending || message.tab_id !== pending.tabId || (sender.tab?.id !== undefined && sender.tab.id !== pending.tabId)) {

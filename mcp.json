@@ -25,7 +25,9 @@
         "wait_for": "direct",
         "scroll": "direct",
         "screenshot": "direct",
-        "configure_agent": "direct"
+        "configure_agent": "direct",
+        "get_selection": "direct",
+        "get_pending_action": "direct"
       },
       "description": "Control selected Chrome profiles and tabs through the per-agent-directory shared Pi Bridge broker. Multiple Pi sessions reuse one loopback endpoint; pass profile IDs when multiple Chrome profiles are connected."
     }

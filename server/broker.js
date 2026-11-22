@@ -51,6 +51,7 @@ const BROKER_COMMANDS = new Set([
   "manage_downloads", "extract", "track_events", "find_setting", "session_fixture", "cookie_audit", "http_auth",
   "watch_dom", "watch", "animations", "frames", "save_page", "handoff", "perf_trace", "screencast",
   "extract_table", "element_screenshot", "full_page_screenshot", "configure_agent",
+  "get_selection", "get_pending_action",
 ]);
 const PROFILE_DEBUGGER_COMMANDS = new Set([
   "get_accessibility_tree", "get_visible_dom", "get_by_role", "click_by_role", "fill_by_role",
