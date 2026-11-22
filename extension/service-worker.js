@@ -312,6 +312,22 @@ async function showQuickActionHint(text) {
 
 let quickActionMenusInstall = null;
 
+function createQuickActionMenu(item) {
+  const definition = { id: item.id, title: item.title, contexts: ["selection"] };
+  chrome.contextMenus.create(definition, () => {
+    const error = chrome.runtime.lastError;
+    // Reading lastError keeps Chrome from logging an unchecked runtime error.
+    if (!error) return;
+    // A menu item with this id survived the removal (for example a previous
+    // worker instance still owns it): drop that id explicitly and retry once.
+    if (!/duplicate/i.test(error.message || "")) return;
+    chrome.contextMenus.remove(item.id, () => {
+      void chrome.runtime.lastError;
+      chrome.contextMenus.create(definition, () => { void chrome.runtime.lastError; });
+    });
+  });
+}
+
 function installQuickActionMenus() {
   if (!globalThis.chrome?.contextMenus) return Promise.resolve();
   // The service worker can start while onInstalled/onStartup also ask for the
@@ -325,10 +341,7 @@ function installQuickActionMenus() {
         // A missing contextMenus API or a failing removal must not block the rest.
       }
       for (const item of QUICK_ACTION_MENU_ITEMS) {
-        chrome.contextMenus.create({ id: item.id, title: item.title, contexts: ["selection"] }, () => {
-          // Reading lastError keeps Chrome from logging an unchecked runtime error.
-          void chrome.runtime.lastError;
-        });
+        createQuickActionMenu(item);
       }
     })().finally(() => {
       quickActionMenusInstall = null;
