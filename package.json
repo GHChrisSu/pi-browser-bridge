@@ -17,6 +17,7 @@
     "bin/",
     "extension/",
     "extensions/",
+    "prompts/",
     "server/",
     "scripts/",
     "docs/",
@@ -57,7 +58,12 @@
     "extensions": [
       "./extensions/index.js"
     ],
-    "mcp": "./mcp.json"
+    "mcp": "./mcp.json",
+    "prompts": [
+      "./prompts/research.md",
+      "./prompts/testing.md",
+      "./prompts/browsing.md"
+    ]
   },
   "pi-subagents": {
     "agents": [
