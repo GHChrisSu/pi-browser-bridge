@@ -12,6 +12,22 @@ const MAX_MCP_PAYLOAD = 24 * 1024 * 1024;
 const DEFAULT_CONNECT_WAIT_MS = 8_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const PROFILE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const EVENT_KINDS = new Set(["attention", "action"]);
+
+function sanitizeExtensionEvent(event) {
+  if (!event || typeof event !== "object" || Array.isArray(event)) return null;
+  if (!EVENT_KINDS.has(event.kind)) return null;
+  const clean = {
+    kind: event.kind,
+    event: String(event.event || "").slice(0, 60),
+    ts: typeof event.ts === "number" && Number.isFinite(event.ts) ? event.ts : Date.now(),
+  };
+  if (Number.isInteger(event.tab_id)) clean.tab_id = event.tab_id;
+  if (typeof event.attention === "string") clean.attention = event.attention.slice(0, 60);
+  if (typeof event.note === "string") clean.note = event.note.slice(0, 500);
+  if (typeof event.action === "string") clean.action = event.action.slice(0, 60);
+  return clean;
+}
 const PROFILE_WRITE_COMMANDS = new Set([
   "navigate", "click", "fill_form", "type_text", "press_key", "scroll",
   "click_by_role", "fill_by_role", "fill_accessibility_node", "click_dom_node",
@@ -553,11 +569,27 @@ export class BrowserBroker {
       this.lastSeenAt = at;
       return;
     }
+    if (response.type === "event") {
+      const event = sanitizeExtensionEvent(response.event);
+      if (!event) return;
+      this.#broadcastEvent(event, profileId);
+      return;
+    }
     if (!response.id || !["result", "error"].includes(response.type)) return;
     const pending = this.pending.get(response.id);
     if (!pending || pending.socket !== socket || pending.profileId !== profileId) return;
     if (response.type === "error") pending.finish(new Error(String(response.error || "Browser command failed")));
     else pending.finish(null, response.data);
+  }
+
+  #broadcastEvent(event, profileId) {
+    const payload = JSON.stringify({ type: "event", event: { ...event, profile_id: profileId } });
+    for (const client of this.mcpClients.values()) {
+      if (client?.readyState === WebSocket.OPEN) {
+        try { client.send(payload); } catch { /* the client will notice the closed socket */ }
+      }
+    }
+    try { this.onExtensionEvent?.(event, profileId); } catch { /* listeners must not break the broker */ }
   }
 
   #connectedProfiles() {

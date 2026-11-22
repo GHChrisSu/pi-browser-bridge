@@ -43,3 +43,37 @@ test("session recorder stores only the safe allowlisted request shape and replay
   assert.deepEqual(await recorder.control("list"), { recordings: ["smoke"] });
   assert.deepEqual(await recorder.control("delete", { name: "smoke" }), { deleted: "smoke" });
 });
+
+test("session recorder journals attention events pushed by the extension", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "pi-browser-bridge-session-events-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = home;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(home, { recursive: true, force: true });
+  });
+
+  let eventHandler = null;
+  const broker = {
+    getStatus: async () => ({ connected: true }),
+    listProfiles: async () => [],
+    resetPairing: async () => ({ reset: true }),
+    request: async () => ({ ok: true }),
+    onEvent: (handler) => { eventHandler = handler; return () => { eventHandler = null; }; },
+  };
+  const recorder = createSessionRecorder(broker);
+  await recorder.control("start", { name: "events" });
+  assert.equal(typeof eventHandler, "function");
+  eventHandler({ kind: "attention", event: "tab_marked", tab_id: 5, attention: "human_required", note: "captcha", ts: 123 });
+  eventHandler({ kind: "action", event: "queued", tab_id: 6, action: "explain", ts: 124 });
+  const stopped = await recorder.control("stop");
+  const lines = (await readFile(stopped.file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(lines.length, 3);
+  assert.equal(lines[1].kind, "attention");
+  assert.equal(lines[1].version, 1);
+  assert.equal(lines[1].attention, "human_required");
+  assert.equal(lines[1].tab_id, 5);
+  assert.equal(lines[2].kind, "action");
+  assert.equal(lines[2].action, "explain");
+});

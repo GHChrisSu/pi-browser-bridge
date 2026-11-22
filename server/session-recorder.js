@@ -73,6 +73,26 @@ export function createSessionRecorder(broker) {
     },
   };
 
+  // Attention and quick-action events pushed by the Chrome extension.
+  const unsubscribe = typeof broker.onEvent === "function"
+    ? broker.onEvent((event) => {
+      if (!active || !event || typeof event !== "object") return;
+      const entry = {
+        kind: event.kind === "action" ? "action" : "attention",
+        version: 1,
+        ts: typeof event.ts === "number" ? event.ts : Date.now(),
+        event: typeof event.event === "string" ? event.event.slice(0, 60) : null,
+        tab_id: Number.isInteger(event.tab_id) ? event.tab_id : null,
+        attention: typeof event.attention === "string" ? event.attention.slice(0, 60) : null,
+        note: typeof event.note === "string" ? event.note.slice(0, 500) : null,
+        action: typeof event.action === "string" ? event.action.slice(0, 60) : null,
+        profile_id: typeof event.profile_id === "string" ? event.profile_id : null,
+      };
+      const path = active.path;
+      writeChain = writeChain.then(() => appendFile(path, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 })).catch(() => {});
+    })
+    : null;
+
   async function control(action, input = {}) {
     if (action === "list") {
       await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -131,5 +151,5 @@ export function createSessionRecorder(broker) {
     throw new Error("action must be start, stop, list, replay, or delete");
   }
 
-  return { broker: wrappedBroker, control };
+  return { broker: wrappedBroker, control, unsubscribe };
 }

@@ -237,6 +237,7 @@ export class SharedBrokerClient {
     this.clientId = clientId;
     this.health = health;
     this.pending = new Map();
+    this.eventHandlers = new Set();
     this.closed = false;
     socket.on("message", (raw) => this.#onMessage(raw));
     socket.on("close", () => this.#failPending(new Error("Shared Pi Bridge broker connection closed")));
@@ -303,6 +304,13 @@ export class SharedBrokerClient {
     return this.#call("reset_pairing");
   }
 
+  // Events pushed by the broker (for example attention events from the Chrome extension).
+  onEvent(handler) {
+    if (typeof handler !== "function") return () => {};
+    this.eventHandlers.add(handler);
+    return () => this.eventHandlers.delete(handler);
+  }
+
   async close() {
     if (this.closed) return;
     this.closed = true;
@@ -342,6 +350,14 @@ export class SharedBrokerClient {
   #onMessage(raw) {
     let message;
     try { message = JSON.parse(raw.toString()); } catch { return; }
+    if (message.type === "event") {
+      const event = message.event;
+      if (!event || typeof event !== "object") return;
+      for (const handler of this.eventHandlers) {
+        try { handler(event); } catch { /* a listener must not break the client */ }
+      }
+      return;
+    }
     if (message.type !== "rpc_result" || typeof message.id !== "string") return;
     const pending = this.pending.get(message.id);
     if (!pending) return;

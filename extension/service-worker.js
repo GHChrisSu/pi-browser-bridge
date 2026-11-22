@@ -342,6 +342,7 @@ async function assertTabAllowed(command, params) {
     : behavior === "slow_down"
       ? "The agent is configured to slow down: wait for the check to clear and retry later."
       : "Ask the user to solve the check in that tab, then retry.";
+  emitExtensionEvent({ kind: "attention", event: "action_blocked", tab_id: tabId, attention: ATTENTION_HUMAN_REQUIRED, note: entry.reason || reasonText(entry.status, entry) });
   throw new Error(`requires_human: tab ${tabId} needs a human check before the agent can work with it — ${entry.reason || reasonText(entry.status, entry)}. ${hint}`);
 }
 
@@ -381,7 +382,10 @@ async function applyTabAttention(tabId, detected) {
   };
   await setAttentionForTab(tabId, entry);
   await updateAttentionBadge();
-  if (previous?.status !== status) await notifyAttention(tabId, entry);
+  if (previous?.status !== status) {
+    emitExtensionEvent({ kind: "attention", event: "tab_marked", tab_id: tabId, attention: status, note: entry.reason });
+    await notifyAttention(tabId, entry);
+  }
   return entry;
 }
 
@@ -418,6 +422,16 @@ async function playAttentionSound(tabId, soundId) {
   try {
     await chrome.runtime.sendMessage({ type: "pi-browser-bridge:play-sound", sound_id: soundId });
     attentionSoundPlayedAt.set(tabId, Date.now());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function emitExtensionEvent(event) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+  try {
+    socket.send(JSON.stringify({ type: "event", event: { ...event, ts: Date.now() } }));
     return true;
   } catch {
     return false;
@@ -1580,6 +1594,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false });
       return false;
     }
+    emitExtensionEvent({ kind: "attention", event: "human_responded", tab_id: message.tab_id, note: `The user answered the handoff prompt (${result.action}).` });
     pending.finish(result);
     sendResponse({ ok: true });
     return false;
