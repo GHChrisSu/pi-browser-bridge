@@ -385,9 +385,50 @@ async function applyTabAttention(tabId, detected) {
   return entry;
 }
 
-// Sound and journal notifications for a newly marked tab (filled in by the sound and journal tasks).
+// Sound and journal notifications for a newly marked tab.
+const ATTENTION_SOUND_THROTTLE_MS = 5_000;
+const attentionSoundPlayedAt = new Map();
+
+async function ensureOffscreenDocument() {
+  if (!globalThis.chrome?.offscreen?.createDocument) return false;
+  try {
+    const granted = await chrome.permissions.contains({ permissions: ["offscreen"] });
+    if (!granted) return false;
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+      documentUrls: [chrome.runtime.getURL("offscreen.html")],
+    });
+    if (!contexts?.length) {
+      await chrome.offscreen.createDocument({
+        url: "offscreen.html",
+        reasons: ["AUDIO_PLAYBACK"],
+        justification: "Play a short alert sound when a tab needs a human check.",
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function playAttentionSound(tabId, soundId) {
+  const last = attentionSoundPlayedAt.get(tabId) || 0;
+  if (Date.now() - last < ATTENTION_SOUND_THROTTLE_MS) return false;
+  if (!await ensureOffscreenDocument()) return false;
+  try {
+    await chrome.runtime.sendMessage({ type: "pi-browser-bridge:play-sound", sound_id: soundId });
+    attentionSoundPlayedAt.set(tabId, Date.now());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function notifyAttention(tabId, entry) {
-  return { tab_id: tabId, status: entry?.status || ATTENTION_NONE, notified: false };
+  const settings = await readAgentSettings();
+  let sound = false;
+  if (settings.sound_enabled !== false) sound = await playAttentionSound(tabId, settings.sound_id || "chime");
+  return { tab_id: tabId, status: entry?.status || ATTENTION_NONE, sound };
 }
 
 function redactedUrl(value) {
