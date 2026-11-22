@@ -310,16 +310,31 @@ async function showQuickActionHint(text) {
   }
 }
 
-async function installQuickActionMenus() {
-  if (!globalThis.chrome?.contextMenus) return;
-  try {
-    await chrome.contextMenus.removeAll();
-    for (const item of QUICK_ACTION_MENU_ITEMS) {
-      chrome.contextMenus.create({ id: item.id, title: item.title, contexts: ["selection"] });
-    }
-  } catch {
-    // Chrome refuses duplicate menu ids; removing all items first avoids that.
+let quickActionMenusInstall = null;
+
+function installQuickActionMenus() {
+  if (!globalThis.chrome?.contextMenus) return Promise.resolve();
+  // The service worker can start while onInstalled/onStartup also ask for the
+  // menus; Chrome rejects a second create() with the same id, so share one
+  // installation promise instead of racing two removeAll/create cycles.
+  if (!quickActionMenusInstall) {
+    quickActionMenusInstall = (async () => {
+      try {
+        await chrome.contextMenus.removeAll();
+      } catch {
+        // A missing contextMenus API or a failing removal must not block the rest.
+      }
+      for (const item of QUICK_ACTION_MENU_ITEMS) {
+        chrome.contextMenus.create({ id: item.id, title: item.title, contexts: ["selection"] }, () => {
+          // Reading lastError keeps Chrome from logging an unchecked runtime error.
+          void chrome.runtime.lastError;
+        });
+      }
+    })().finally(() => {
+      quickActionMenusInstall = null;
+    });
   }
+  return quickActionMenusInstall;
 }
 
 async function handleQuickActionMenu(info, tab) {
