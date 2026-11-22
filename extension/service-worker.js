@@ -1,4 +1,16 @@
 import { ADVANCED_COMMANDS, executeAdvancedCommand, initAdvancedCapabilities } from "./advanced.js";
+import {
+  ATTENTION_HUMAN_REQUIRED,
+  ATTENTION_NONE,
+  clearAttentionForTab,
+  detectAttention,
+  getAttentionForTab,
+  isMutatingCommand,
+  readAttentionMap,
+  reasonText,
+  setAttentionForTab,
+  statusFor,
+} from "./attention.js";
 
 const BRIDGE_URL = "ws://127.0.0.1:43177/bridge";
 const RECONNECT_ALARM = "pi-browser-bridge-reconnect";
@@ -17,6 +29,12 @@ const MAX_AX_SNAPSHOTS = 4;
 const AX_INTERACTIVE_ROLES = new Set(["button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "combobox", "listbox", "textbox", "searchbox", "slider", "spinbutton", "treeitem", "gridcell"]);
 const AX_SAFE_PROPERTIES = new Set(["busy", "checked", "disabled", "editable", "expanded", "focusable", "focused", "invalid", "level", "multiselectable", "placeholder", "pressed", "readonly", "required", "selected", "settable"]);
 const PROFILE_STORAGE_KEY = "piBrowserBridgeProfile";
+// Mutating commands that act on an existing tab; a marked tab blocks exactly these.
+const TAB_SCOPED_MUTATIONS = new Set([
+  "navigate", "click", "fill_form", "type_text", "press_key", "click_by_role", "fill_by_role",
+  "fill_accessibility_node", "click_dom_node", "click_accessibility_node", "upload_file",
+  "download_media", "execute_js", "inject_css", "modify_dom", "handoff",
+]);
 const PROFILE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SENSITIVE_NAME = /password|passcode|secret|token|csrf|authenticity|one.?time|otp|2fa|verification.?code|recovery.?code|private.?key/i;
 const SAFE_KEYS = new Set(["Enter", "Escape", "Tab", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", " "]);
@@ -203,6 +221,93 @@ async function getTab(tabId) {
   const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (!tabs[0]?.id) throw new Error("No active Chrome tab is available");
   return tabs[0];
+}
+
+function attentionFields(entry) {
+  if (!entry || typeof entry !== "object") return { attention: ATTENTION_NONE, attention_reason: null, attention_detected_at: null };
+  return {
+    attention: entry.status || ATTENTION_NONE,
+    attention_reason: entry.reason || null,
+    attention_detected_at: entry.detected_at || null,
+  };
+}
+
+async function updateAttentionBadge() {
+  const map = await readAttentionMap();
+  const entries = Object.values(map).filter((entry) => entry && entry.status);
+  const needsHuman = entries.some((entry) => entry.status === ATTENTION_HUMAN_REQUIRED);
+  const text = needsHuman ? "!" : entries.length ? "?" : "";
+  try {
+    await chrome.action.setBadgeBackgroundColor({ color: needsHuman ? "#c62828" : "#ef6c00" });
+    await chrome.action.setBadgeText({ text });
+  } catch {
+    // The action API may be unavailable in some Chrome builds.
+  }
+}
+
+async function resolveTargetTabId(params) {
+  if (Number.isInteger(params?.tab_id)) return params.tab_id;
+  try {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    return Number.isInteger(tabs[0]?.id) ? tabs[0].id : null;
+  } catch {
+    return null;
+  }
+}
+
+// A marked tab blocks mutations only; reads stay allowed.
+async function assertTabAllowsMutation(command, params) {
+  if (!TAB_SCOPED_MUTATIONS.has(String(command || "")) || !isMutatingCommand(command)) return;
+  const tabId = await resolveTargetTabId(params);
+  if (!Number.isInteger(tabId)) return;
+  const entry = await getAttentionForTab(tabId);
+  if (!entry || entry.status !== ATTENTION_HUMAN_REQUIRED) return;
+  throw new Error(`requires_human: tab ${tabId} needs a human check before the agent can change it — ${entry.reason || reasonText(entry.status, entry)}. Ask the user to solve the check in that tab, then retry.`);
+}
+
+async function inspectTabAttention(tabId) {
+  if (!Number.isInteger(tabId)) return null;
+  let page;
+  try {
+    page = await executeInTab(tabId, () => ({
+      title: document.title,
+      url: location.href,
+      html: (document.documentElement?.outerHTML || "").slice(0, 200_000),
+      text: (document.body?.innerText || "").slice(0, 4_000),
+    }));
+  } catch {
+    return null;
+  }
+  if (!page || typeof page !== "object") return null;
+  const detected = detectAttention({ page, http: { status: null, url: page.url, title: page.title } });
+  return await applyTabAttention(tabId, detected);
+}
+
+async function applyTabAttention(tabId, detected) {
+  const status = statusFor(detected);
+  const map = await readAttentionMap();
+  const previous = map[String(tabId)] || null;
+  if (status === ATTENTION_NONE) {
+    if (!previous) return null;
+    await clearAttentionForTab(tabId);
+    await updateAttentionBadge();
+    return null;
+  }
+  const entry = {
+    status,
+    kind: detected?.kind || null,
+    reason: reasonText(status, detected),
+    detected_at: new Date().toISOString(),
+  };
+  await setAttentionForTab(tabId, entry);
+  await updateAttentionBadge();
+  if (previous?.status !== status) await notifyAttention(tabId, entry);
+  return entry;
+}
+
+// Sound and journal notifications for a newly marked tab (filled in by the sound and journal tasks).
+async function notifyAttention(tabId, entry) {
+  return { tab_id: tabId, status: entry?.status || ATTENTION_NONE, notified: false };
 }
 
 function redactedUrl(value) {
@@ -645,7 +750,7 @@ async function getPiWorkspace(workspaceId) {
   return group;
 }
 
-function tabSummary(tab, groupsById) {
+function tabSummary(tab, groupsById, attention) {
   const group = groupsById.get(tab.groupId);
   return {
     id: tab.id,
@@ -655,6 +760,7 @@ function tabSummary(tab, groupsById) {
     pinned: Boolean(tab.pinned),
     window_id: tab.windowId,
     index: tab.index,
+    ...attentionFields(attention),
     workspace_id: group?.title?.startsWith(WORKSPACE_PREFIX) ? group.id : null,
     group_title: group?.title?.startsWith(WORKSPACE_PREFIX) ? group.title : null,
     group_color: group?.title?.startsWith(WORKSPACE_PREFIX) ? group.color : null,
@@ -805,6 +911,7 @@ function safeDownloadFilename(value, mimeType = "") {
 }
 
 async function executeCommand(command, params) {
+  await assertTabAllowsMutation(command, params);
   if (ADVANCED_COMMANDS.has(command)) {
     return executeAdvancedCommand(command, params, { getTab, executeInTab, withDebugger, handleJavaScriptDialog, waitForDownload, downloadSummary, createHandoffWaiter });
   }
@@ -888,16 +995,18 @@ async function executeCommand(command, params) {
     }
     case "get_active_tab": {
       const tab = await getTab(params.tab_id);
-      return { id: tab.id, title: tab.title || "", url: redactedUrl(tab.url), active: Boolean(tab.active) };
+      const attention = await getAttentionForTab(tab.id);
+      return { id: tab.id, title: tab.title || "", url: redactedUrl(tab.url), active: Boolean(tab.active), ...attentionFields(attention) };
     }
     case "list_tabs": {
       const current = await getTab();
-      const [tabs, groups] = await Promise.all([
+      const [tabs, groups, attentionMap] = await Promise.all([
         chrome.tabs.query({ windowId: current.windowId }),
         chrome.tabGroups.query({ windowId: current.windowId }),
+        readAttentionMap(),
       ]);
       const groupsById = new Map(groups.map((group) => [group.id, group]));
-      return { window_id: current.windowId, tabs: tabs.map((tab) => tabSummary(tab, groupsById)) };
+      return { window_id: current.windowId, tabs: tabs.map((tab) => tabSummary(tab, groupsById, attentionMap[String(tab.id)])) };
     }
     case "list_workspaces": {
       const current = await getTab();
@@ -1003,7 +1112,9 @@ async function executeCommand(command, params) {
     }
     case "read_page": {
       const tab = await getTab(params.tab_id);
-      return await readPage(tab.id, textLimit(params.max_length));
+      const page = await readPage(tab.id, textLimit(params.max_length));
+      await inspectTabAttention(tab.id);
+      return page;
     }
     case "list_page_assets": {
       const tab = await getTab(params.tab_id);
@@ -1064,7 +1175,7 @@ async function executeCommand(command, params) {
     }
     case "get_page_info": {
       const tab = await getTab(params.tab_id);
-      return await executeInTab(tab.id, () => ({
+      const info = await executeInTab(tab.id, () => ({
         title: document.title,
         url: `${location.origin}${location.pathname}`,
         ready_state: document.readyState,
@@ -1082,6 +1193,8 @@ async function executeCommand(command, params) {
           })),
         })),
       }));
+      await inspectTabAttention(tab.id);
+      return info;
     }
     case "get_accessibility_tree": {
       const tab = await getTab(params.tab_id);
