@@ -13,6 +13,8 @@ export const DEFAULT_BROKER_IDLE_TIMEOUT_MS = 0;
 const STARTUP_TIMEOUT_MS = 12_000;
 const HEALTH_TIMEOUT_MS = 500;
 const MCP_RESPONSE_TIMEOUT_MS = 30_000;
+const RECONNECT_TIMEOUT_MS = 20_000;
+const RECONNECT_BACKOFF_MS = { initial: 200, max: 2_000 };
 const TOKEN_PATTERN = /^[a-f0-9]{64}$/;
 
 export function getAgentDirectory(env = process.env) {
@@ -231,17 +233,34 @@ async function startDaemon(packageRoot, agentDir, port, idleTimeoutMs, attemptId
 }
 
 export class SharedBrokerClient {
-  constructor(socket, address, clientId, health) {
+  // `reconnect` returns a fresh connected client (starting the broker again when it is gone);
+  // its socket is adopted in place, so wrappers bound to this object keep working.
+  constructor(socket, address, clientId, health, reconnect = null) {
     this.socket = socket;
     this.address = address;
     this.clientId = clientId;
     this.health = health;
+    this.reconnect = reconnect;
     this.pending = new Map();
     this.eventHandlers = new Set();
     this.closed = false;
+    this.reconnecting = null;
+    this.#listen(socket);
+  }
+
+  #listen(socket) {
     socket.on("message", (raw) => this.#onMessage(raw));
-    socket.on("close", () => this.#failPending(new Error("Shared Pi Bridge broker connection closed")));
+    socket.on("close", () => {
+      this.#failPending(new Error("Shared Pi Bridge broker connection closed"));
+      if (!this.closed) void this.#ensureConnected().catch(() => {});
+    });
     socket.on("error", (error) => this.#failPending(new Error(`Shared Pi Bridge broker error: ${error.message}`)));
+  }
+
+  #unlisten(socket) {
+    socket.removeAllListeners("message");
+    socket.removeAllListeners("close");
+    socket.removeAllListeners("error");
   }
 
   static async connect({ host = DEFAULT_HOST, port, token, timeoutMs = 5_000 }) {
@@ -324,7 +343,57 @@ export class SharedBrokerClient {
     }
   }
 
-  #call(method, params = {}, timeoutMs = MCP_RESPONSE_TIMEOUT_MS) {
+  async #call(method, params = {}, timeoutMs = MCP_RESPONSE_TIMEOUT_MS) {
+    for (let attempt = 0; this.socket.readyState !== WebSocket.OPEN; attempt += 1) {
+      if (this.closed || attempt >= 3) throw new Error("Shared Pi Bridge broker is disconnected");
+      await this.#ensureConnected();
+    }
+    return this.#send(method, params, timeoutMs);
+  }
+
+  async #ensureConnected() {
+    if (this.closed) throw new Error("Shared Pi Bridge broker is disconnected");
+    if (this.socket.readyState === WebSocket.OPEN) return;
+    this.reconnecting ||= this.#reconnect().finally(() => { this.reconnecting = null; });
+    await this.reconnecting;
+  }
+
+  async #reconnect() {
+    if (typeof this.reconnect !== "function") throw new Error("Shared Pi Bridge broker is disconnected");
+    const deadline = Date.now() + RECONNECT_TIMEOUT_MS;
+    let backoffMs = RECONNECT_BACKOFF_MS.initial;
+    for (;;) {
+      try {
+        const next = await this.reconnect();
+        if (this.closed) {
+          await next.close();
+          throw new Error("Shared Pi Bridge broker is disconnected");
+        }
+        this.#adopt(next);
+        return;
+      } catch (error) {
+        if (error.permanent || this.closed || Date.now() + backoffMs >= deadline) {
+          throw new Error(`Shared Pi Bridge broker is disconnected and could not be reconnected: ${error.message}`);
+        }
+      }
+      await delay(backoffMs);
+      backoffMs = Math.min(backoffMs * 2, RECONNECT_BACKOFF_MS.max);
+    }
+  }
+
+  #adopt(next) {
+    this.#unlisten(this.socket);
+    this.socket = next.socket;
+    this.address = next.address;
+    this.clientId = next.clientId;
+    this.health = next.health;
+    next.closed = true;
+    this.#unlisten(next.socket);
+    this.#listen(this.socket);
+    for (const handler of next.eventHandlers) this.eventHandlers.add(handler);
+  }
+
+  #send(method, params, timeoutMs) {
     if (this.closed || this.socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error("Shared Pi Bridge broker is disconnected"));
     const id = randomUUID();
     const boundedTimeout = Math.max(1_000, Math.min(Number(timeoutMs) || MCP_RESPONSE_TIMEOUT_MS, 120_000));
@@ -394,7 +463,7 @@ export async function connectSharedBroker({
   const targetPort = runtime?.port ?? port;
   const firstProbe = await probeBrokerHealth(host, targetPort);
   if (firstProbe.kind === "shared" || firstProbe.kind === "stopping") {
-    const existing = await attachToExistingBroker(normalizedAgentDir, host, targetPort, startupTimeoutMs);
+    const existing = await attachToExistingBroker(normalizedAgentDir, host, targetPort, startupTimeoutMs, packageRoot);
     if (existing) return existing;
   }
   if (firstProbe.kind === "occupied") throw occupiedPortError(targetPort, firstProbe);
@@ -403,7 +472,7 @@ export async function connectSharedBroker({
   if (!releaseLock) {
     const waitStartedAt = Date.now();
     const attached = await waitForBroker({ agentDir: normalizedAgentDir, host, port: targetPort, timeoutMs: startupTimeoutMs, startedAt: waitStartedAt });
-    return attachToBroker(normalizedAgentDir, host, attached.port);
+    return attachToBroker(normalizedAgentDir, host, attached.port, true, packageRoot);
   }
 
   const attemptId = randomUUID();
@@ -411,14 +480,14 @@ export async function connectSharedBroker({
   try {
     const again = await probeBrokerHealth(host, targetPort);
     if (again.kind === "shared" || again.kind === "stopping") {
-      const existing = await attachToExistingBroker(normalizedAgentDir, host, targetPort, startupTimeoutMs);
+      const existing = await attachToExistingBroker(normalizedAgentDir, host, targetPort, startupTimeoutMs, packageRoot);
       if (existing) return existing;
     }
     if (again.kind === "occupied") throw occupiedPortError(targetPort, again);
     await loadOrCreateMcpToken(normalizedAgentDir);
     await startDaemon(packageRoot, normalizedAgentDir, targetPort, idleTimeoutMs, attemptId);
     const attached = await waitForBroker({ agentDir: normalizedAgentDir, host, port: targetPort, timeoutMs: startupTimeoutMs, attemptId, startedAt });
-    return attachToBroker(normalizedAgentDir, host, attached.port);
+    return attachToBroker(normalizedAgentDir, host, attached.port, true, packageRoot);
   } finally {
     await releaseLock();
   }
@@ -439,7 +508,7 @@ export function configuredIdleTimeout(env = process.env) {
   return value;
 }
 
-async function attachToExistingBroker(agentDir, host, port, timeoutMs) {
+async function attachToExistingBroker(agentDir, host, port, timeoutMs, packageRoot) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
   while (Date.now() < deadline) {
@@ -447,7 +516,7 @@ async function attachToExistingBroker(agentDir, host, port, timeoutMs) {
     if (health.kind === "unavailable") return null;
     if (health.kind === "occupied") throw occupiedPortError(port, health);
     if (health.kind === "shared") {
-      try { return await attachToBroker(agentDir, host, port); }
+      try { return await attachToBroker(agentDir, host, port, true, packageRoot); }
       catch (error) {
         if (!/closed the MCP handshake|ECONNREFUSED|ECONNRESET|socket hang up|Timed out connecting to the shared Pi Bridge broker/i.test(error.message)) throw error;
         lastError = error;
@@ -461,11 +530,13 @@ async function attachToExistingBroker(agentDir, host, port, timeoutMs) {
   throw new Error(`Timed out attaching to the shared Pi Bridge broker on ${host}:${port}`);
 }
 
-async function attachToBroker(agentDir, host, port) {
+async function attachToBroker(agentDir, host, port, reconnect = false, packageRoot) {
   let token;
   try { token = await readMcpToken(agentDir); }
-  catch (error) { throw new Error(`Shared Pi Bridge broker is running but its local authentication state is unavailable: ${error.message}`); }
-  return SharedBrokerClient.connect({ host, port, token });
+  catch (error) { throw Object.assign(new Error(`Shared Pi Bridge broker is running but its local authentication state is unavailable: ${error.message}`), { permanent: true }); }
+  const client = await SharedBrokerClient.connect({ host, port, token });
+  if (reconnect) client.reconnect = () => connectSharedBroker({ agentDir, packageRoot, host, port });
+  return client;
 }
 
 async function waitForBroker({ agentDir, host, port, timeoutMs, attemptId, startedAt }) {
@@ -491,5 +562,5 @@ async function waitForBroker({ agentDir, host, port, timeoutMs, attemptId, start
 
 function occupiedPortError(port, probe) {
   const suffix = probe.statusCode ? ` (HTTP ${probe.statusCode})` : "";
-  return new Error(`Pi Bridge port ${port} is occupied by a server that does not expose the shared-broker health endpoint${suffix}. Stop or upgrade the legacy Pi Bridge session, then reconnect.`);
+  return Object.assign(new Error(`Pi Bridge port ${port} is occupied by a server that does not expose the shared-broker health endpoint${suffix}. Stop or upgrade the legacy Pi Bridge session, then reconnect.`), { permanent: true });
 }

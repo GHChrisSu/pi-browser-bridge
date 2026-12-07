@@ -74,7 +74,7 @@ test("shared broker remains available after the last MCP client exits by default
   assert.equal(initialized.result?.serverInfo?.name, "pi-browser-bridge");
   child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
   const status = await request("tools/call", { name: "get_status", arguments: {} });
-  assert.equal(status.result?.isError, undefined);
+  assert.equal(status.result?.isError, undefined, JSON.stringify(status));
   const runtimePath = join(agentDir, "state", "pi-browser-bridge", "shared-broker", "runtime.json");
   const runtime = JSON.parse(await readFile(runtimePath, "utf8"));
   daemonPid = runtime.pid;
@@ -91,4 +91,72 @@ test("shared broker remains available after the last MCP client exits by default
   assert.equal((await health.json()).daemonId, runtime.daemonId);
   const afterDisconnect = JSON.parse(await readFile(runtimePath, "utf8"));
   assert.equal(afterDisconnect.state, "ready");
+});
+
+test("MCP adapter reconnects after the shared broker goes away", async (t) => {
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-browser-bridge-reconnect-"));
+  const port = await freePort();
+  const child = spawn(process.execPath, [serverPath], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
+    env: {
+      HOME: agentDir,
+      PATH: process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin",
+      LANG: process.env.LANG || "en_US.UTF-8",
+      PI_BROWSER_BRIDGE_PORT: String(port),
+      PI_CODING_AGENT_DIR: agentDir,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const lines = createInterface({ input: child.stdout });
+  const pending = new Map();
+  let nextId = 0;
+  const callStatus = () => new Promise((resolve, reject) => {
+    const id = ++nextId;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error("MCP timeout: get_status")); }, 30_000);
+    pending.set(id, { resolve: (value) => { clearTimeout(timer); resolve(value); } });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "get_status", arguments: {} } })}\n`);
+  });
+  lines.on("line", (line) => {
+    let message;
+    try { message = JSON.parse(line); } catch { return; }
+    const waiter = pending.get(message.id);
+    if (waiter) { pending.delete(message.id); waiter.resolve(message); }
+  });
+  const runtimePath = join(agentDir, "state", "pi-browser-bridge", "shared-broker", "runtime.json");
+  let daemonPid;
+  const stopDaemon = async () => {
+    if (!Number.isInteger(daemonPid)) return;
+    try { process.kill(daemonPid, "SIGTERM"); } catch {}
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      try { process.kill(daemonPid, 0); } catch { break; }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  t.after(async () => {
+    try { child.kill("SIGTERM"); } catch {}
+    if (child.exitCode === null) await once(child, "exit").catch(() => {});
+    await stopDaemon();
+    lines.close();
+    await rm(agentDir, { recursive: true, force: true });
+  });
+
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method: "initialize", params: {
+    protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "pi-browser-bridge-reconnect-test", version: "1" },
+  } })}\n`);
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
+
+  const before = await callStatus();
+  assert.equal(before.result?.isError, undefined, JSON.stringify(before));
+  daemonPid = JSON.parse(await readFile(runtimePath, "utf8")).pid;
+
+  await stopDaemon();
+  // Let the adapter observe the closed socket before the next call; a call sent earlier fails in flight.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  const after = await callStatus();
+  assert.equal(after.result?.isError, undefined, `get_status after broker restart failed: ${JSON.stringify(after)}`);
+  const restarted = JSON.parse(await readFile(runtimePath, "utf8"));
+  assert.equal(restarted.state, "ready");
+  assert.notEqual(restarted.pid, daemonPid);
+  daemonPid = restarted.pid;
 });
