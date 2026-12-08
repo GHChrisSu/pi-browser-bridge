@@ -1,4 +1,24 @@
 import { ADVANCED_COMMANDS, executeAdvancedCommand, initAdvancedCapabilities } from "./advanced.js";
+import {
+  ATTENTION_HUMAN_REQUIRED,
+  ATTENTION_NONE,
+  clearAttentionForTab,
+  detectAttention,
+  getAttentionForTab,
+  isMutatingCommand,
+  readAttentionMap,
+  reasonText,
+  setAttentionForTab,
+  statusFor,
+} from "./attention.js";
+import {
+  MAX_SELECTION_CHARS,
+  createQueueState,
+  isStale,
+  normalizeSelection,
+  pushAction,
+  takeAction,
+} from "./quick-actions.js";
 
 const BRIDGE_URL = "ws://127.0.0.1:43177/bridge";
 const RECONNECT_ALARM = "pi-browser-bridge-reconnect";
@@ -16,7 +36,30 @@ const AX_SNAPSHOT_TTL_MS = 120_000;
 const MAX_AX_SNAPSHOTS = 4;
 const AX_INTERACTIVE_ROLES = new Set(["button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "combobox", "listbox", "textbox", "searchbox", "slider", "spinbutton", "treeitem", "gridcell"]);
 const AX_SAFE_PROPERTIES = new Set(["busy", "checked", "disabled", "editable", "expanded", "focusable", "focused", "invalid", "level", "multiselectable", "placeholder", "pressed", "readonly", "required", "selected", "settable"]);
+const QUICK_ACTION_MENU_ITEMS = [
+  { id: "pi-bridge-explain", title: "Explain selection with Pi", action: "explain" },
+  { id: "pi-bridge-translate", title: "Translate selection with Pi", action: "translate" },
+];
+const AGENT_SETTINGS_KEY = "piBrowserBridgeAgentSettings";
+const SELECTION_STORAGE_KEY = "piBrowserBridgeSelection";
+const QUICK_ACTIONS_STORAGE_KEY = "piBrowserBridgeQuickActions";
+const AGENT_SOUND_IDS = ["chime", "ping", "alert"];
+const AGENT_ANTIBOT_BEHAVIORS = ["pause_and_ask", "slow_down", "stop"];
+const AGENT_JOURNAL_DETAILS = ["snippets", "detailed"];
+const DEFAULT_AGENT_SETTINGS = {
+  sound_enabled: true,
+  sound_id: "chime",
+  antibot_behavior: "pause_and_ask",
+  journal_detail: "snippets",
+  status_colors: true,
+};
 const PROFILE_STORAGE_KEY = "piBrowserBridgeProfile";
+// Mutating commands that act on an existing tab; a marked tab blocks exactly these.
+const TAB_SCOPED_MUTATIONS = new Set([
+  "navigate", "click", "fill_form", "type_text", "press_key", "click_by_role", "fill_by_role",
+  "fill_accessibility_node", "click_dom_node", "click_accessibility_node", "upload_file",
+  "download_media", "execute_js", "inject_css", "modify_dom", "handoff",
+]);
 const PROFILE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SENSITIVE_NAME = /password|passcode|secret|token|csrf|authenticity|one.?time|otp|2fa|verification.?code|recovery.?code|private.?key/i;
 const SAFE_KEYS = new Set(["Enter", "Escape", "Tab", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", " "]);
@@ -203,6 +246,355 @@ async function getTab(tabId) {
   const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (!tabs[0]?.id) throw new Error("No active Chrome tab is available");
   return tabs[0];
+}
+
+async function readAgentSettings() {
+  const storage = globalThis.chrome?.storage?.local;
+  if (!storage) return { ...DEFAULT_AGENT_SETTINGS };
+  try {
+    const stored = (await storage.get(AGENT_SETTINGS_KEY))?.[AGENT_SETTINGS_KEY];
+    return { ...DEFAULT_AGENT_SETTINGS, ...(stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {}) };
+  } catch {
+    return { ...DEFAULT_AGENT_SETTINGS };
+  }
+}
+
+function validateAgentSettings(patch) {
+  const errors = [];
+  const clean = {};
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    throw new Error("configure_agent expects a settings object");
+  }
+  if (patch.sound_enabled !== undefined) {
+    if (typeof patch.sound_enabled !== "boolean") errors.push("sound_enabled must be true or false");
+    else clean.sound_enabled = patch.sound_enabled;
+  }
+  if (patch.sound_id !== undefined) {
+    if (!AGENT_SOUND_IDS.includes(patch.sound_id)) errors.push(`sound_id must be one of: ${AGENT_SOUND_IDS.join(", ")}`);
+    else clean.sound_id = patch.sound_id;
+  }
+  if (patch.antibot_behavior !== undefined) {
+    if (!AGENT_ANTIBOT_BEHAVIORS.includes(patch.antibot_behavior)) errors.push(`antibot_behavior must be one of: ${AGENT_ANTIBOT_BEHAVIORS.join(", ")}`);
+    else clean.antibot_behavior = patch.antibot_behavior;
+  }
+  if (patch.journal_detail !== undefined) {
+    if (!AGENT_JOURNAL_DETAILS.includes(patch.journal_detail)) errors.push(`journal_detail must be one of: ${AGENT_JOURNAL_DETAILS.join(", ")}`);
+    else clean.journal_detail = patch.journal_detail;
+  }
+  if (patch.status_colors !== undefined) {
+    if (typeof patch.status_colors !== "boolean") errors.push("status_colors must be true or false");
+    else clean.status_colors = patch.status_colors;
+  }
+  if (errors.length) throw new Error(`configure_agent: ${errors.join("; ")}`);
+  return clean;
+}
+
+async function writeAgentSettings(patch) {
+  const clean = validateAgentSettings(patch);
+  const settings = { ...(await readAgentSettings()), ...clean };
+  const storage = globalThis.chrome?.storage?.local;
+  if (storage) {
+    try { await storage.set({ [AGENT_SETTINGS_KEY]: settings }); } catch { /* storage may be unavailable */ }
+  }
+  return settings;
+}
+
+async function showQuickActionHint(text) {
+  try {
+    await chrome.action.setBadgeBackgroundColor({ color: "#ef6c00" });
+    await chrome.action.setBadgeText({ text: "…" });
+    await chrome.action.setTitle({ title: text });
+    setTimeout(() => { void updateQuickActionBadge(); }, 3_000);
+  } catch {
+    // The action API may be unavailable in some Chrome builds.
+  }
+}
+
+let quickActionMenusInstall = null;
+
+function createQuickActionMenu(item) {
+  const definition = { id: item.id, title: item.title, contexts: ["selection"] };
+  chrome.contextMenus.create(definition, () => {
+    const error = chrome.runtime.lastError;
+    // Reading lastError keeps Chrome from logging an unchecked runtime error.
+    if (!error) return;
+    // A menu item with this id survived the removal (for example a previous
+    // worker instance still owns it): drop that id explicitly and retry once.
+    if (!/duplicate/i.test(error.message || "")) return;
+    chrome.contextMenus.remove(item.id, () => {
+      void chrome.runtime.lastError;
+      chrome.contextMenus.create(definition, () => { void chrome.runtime.lastError; });
+    });
+  });
+}
+
+function installQuickActionMenus() {
+  if (!globalThis.chrome?.contextMenus) return Promise.resolve();
+  // The service worker can start while onInstalled/onStartup also ask for the
+  // menus; Chrome rejects a second create() with the same id, so share one
+  // installation promise instead of racing two removeAll/create cycles.
+  if (!quickActionMenusInstall) {
+    quickActionMenusInstall = (async () => {
+      try {
+        await chrome.contextMenus.removeAll();
+      } catch {
+        // A missing contextMenus API or a failing removal must not block the rest.
+      }
+      for (const item of QUICK_ACTION_MENU_ITEMS) {
+        createQuickActionMenu(item);
+      }
+    })().finally(() => {
+      quickActionMenusInstall = null;
+    });
+  }
+  return quickActionMenusInstall;
+}
+
+async function handleQuickActionMenu(info, tab) {
+  const item = QUICK_ACTION_MENU_ITEMS.find((candidate) => candidate.id === info?.menuItemId);
+  if (!item) return;
+  const text = String(info.selectionText || "").trim();
+  const tabId = Number.isInteger(tab?.id) ? tab.id : null;
+  if (!text || !Number.isInteger(tabId)) {
+    await showQuickActionHint("Pi Bridge: select some text first");
+    return;
+  }
+  const state = await readQueueState();
+  const next = pushAction(state, {
+    action: item.action,
+    text,
+    tab_id: tabId,
+    url: String(tab?.url || info.pageUrl || "").slice(0, 2_048),
+  });
+  await writeQueueState(next);
+  await updateQuickActionBadge();
+  emitExtensionEvent({ kind: "action", event: "queued", tab_id: tabId, action: item.action, note: "The user requested a quick action from the Chrome context menu." });
+}
+
+async function readStoredMap(key) {
+  const storage = globalThis.chrome?.storage?.local;
+  if (!storage) return {};
+  try {
+    const stored = (await storage.get(key))?.[key];
+    return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+  } catch {
+    return {};
+  }
+}
+
+async function storeSelection(tabId, selection) {
+  if (!Number.isInteger(tabId)) return null;
+  const storage = globalThis.chrome?.storage?.local;
+  const map = await readStoredMap(SELECTION_STORAGE_KEY);
+  const normalized = normalizeSelection(selection?.text);
+  if (!normalized.text) {
+    delete map[String(tabId)];
+  } else {
+    map[String(tabId)] = {
+      text: normalized.text,
+      url: String(selection?.url || "").slice(0, 2_048),
+      captured_at: Number.isFinite(selection?.captured_at) ? selection.captured_at : Date.now(),
+      truncated: normalized.truncated,
+    };
+  }
+  if (storage) {
+    try { await storage.set({ [SELECTION_STORAGE_KEY]: map }); } catch { /* storage may be unavailable */ }
+  }
+  return map[String(tabId)] || null;
+}
+
+async function readQueueState() {
+  const storage = globalThis.chrome?.storage?.local;
+  if (!storage) return createQueueState();
+  try {
+    const stored = (await storage.get(QUICK_ACTIONS_STORAGE_KEY))?.[QUICK_ACTIONS_STORAGE_KEY];
+    if (!stored || typeof stored !== "object") return createQueueState();
+    return { ...createQueueState(), ...stored };
+  } catch {
+    return createQueueState();
+  }
+}
+
+async function writeQueueState(state) {
+  const storage = globalThis.chrome?.storage?.local;
+  if (storage) {
+    try { await storage.set({ [QUICK_ACTIONS_STORAGE_KEY]: state }); } catch { /* storage may be unavailable */ }
+  }
+  return state;
+}
+
+async function updateQuickActionBadge() {
+  const queue = await readQueueState();
+  const attentionMap = await readAttentionMap();
+  const entries = Object.values(attentionMap).filter((entry) => entry && entry.status);
+  const needsHuman = entries.some((entry) => entry.status === ATTENTION_HUMAN_REQUIRED);
+  const text = needsHuman ? "!" : entries.length ? "?" : queue?.waiting ? "•" : "";
+  try {
+    await chrome.action.setBadgeBackgroundColor({ color: needsHuman ? "#c62828" : queue?.waiting ? "#1565c0" : "#ef6c00" });
+    await chrome.action.setBadgeText({ text });
+  } catch {
+    // The action API may be unavailable in some Chrome builds.
+  }
+}
+
+function attentionFields(entry) {
+  if (!entry || typeof entry !== "object") return { attention: ATTENTION_NONE, attention_reason: null, attention_detected_at: null };
+  return {
+    attention: entry.status || ATTENTION_NONE,
+    attention_reason: entry.reason || null,
+    attention_detected_at: entry.detected_at || null,
+  };
+}
+
+async function updateAttentionBadge() {
+  const map = await readAttentionMap();
+  const entries = Object.values(map).filter((entry) => entry && entry.status);
+  const needsHuman = entries.some((entry) => entry.status === ATTENTION_HUMAN_REQUIRED);
+  const text = needsHuman ? "!" : entries.length ? "?" : "";
+  try {
+    await chrome.action.setBadgeBackgroundColor({ color: needsHuman ? "#c62828" : "#ef6c00" });
+    await chrome.action.setBadgeText({ text });
+  } catch {
+    // The action API may be unavailable in some Chrome builds.
+  }
+}
+
+async function resolveTargetTabId(params) {
+  if (Number.isInteger(params?.tab_id)) return params.tab_id;
+  try {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    return Number.isInteger(tabs[0]?.id) ? tabs[0].id : null;
+  } catch {
+    return null;
+  }
+}
+
+// A marked tab blocks mutations only; reads stay allowed (unless antibot_behavior is "stop").
+const ATTENTION_ALWAYS_ALLOWED = new Set([
+  "get_status", "list_tabs", "get_active_tab", "configure_agent", "get_selection", "get_pending_action",
+]);
+
+async function assertTabAllowed(command, params) {
+  const name = String(command || "");
+  if (ATTENTION_ALWAYS_ALLOWED.has(name)) return;
+  const mutating = TAB_SCOPED_MUTATIONS.has(name) && isMutatingCommand(name);
+  if (!mutating) {
+    const settings = await readAgentSettings();
+    if ((settings.antibot_behavior || "pause_and_ask") !== "stop") return;
+  }
+  const tabId = await resolveTargetTabId(params);
+  if (!Number.isInteger(tabId)) return;
+  const entry = await getAttentionForTab(tabId);
+  if (!entry || entry.status !== ATTENTION_HUMAN_REQUIRED) return;
+  const settings = await readAgentSettings();
+  const behavior = settings.antibot_behavior || "pause_and_ask";
+  if (!mutating && behavior !== "stop") return;
+  const hint = behavior === "stop"
+    ? "The agent is configured to stop working on this tab until a person resolves the check."
+    : behavior === "slow_down"
+      ? "The agent is configured to slow down: wait for the check to clear and retry later."
+      : "Ask the user to solve the check in that tab, then retry.";
+  emitExtensionEvent({ kind: "attention", event: "action_blocked", tab_id: tabId, attention: ATTENTION_HUMAN_REQUIRED, note: entry.reason || reasonText(entry.status, entry) });
+  throw new Error(`requires_human: tab ${tabId} needs a human check before the agent can work with it — ${entry.reason || reasonText(entry.status, entry)}. ${hint}`);
+}
+
+async function inspectTabAttention(tabId) {
+  if (!Number.isInteger(tabId)) return null;
+  let page;
+  try {
+    page = await executeInTab(tabId, () => ({
+      title: document.title,
+      url: location.href,
+      html: (document.documentElement?.outerHTML || "").slice(0, 200_000),
+      text: (document.body?.innerText || "").slice(0, 4_000),
+    }));
+  } catch {
+    return null;
+  }
+  if (!page || typeof page !== "object") return null;
+  const detected = detectAttention({ page, http: { status: null, url: page.url, title: page.title } });
+  return await applyTabAttention(tabId, detected);
+}
+
+async function applyTabAttention(tabId, detected) {
+  const status = statusFor(detected);
+  const map = await readAttentionMap();
+  const previous = map[String(tabId)] || null;
+  if (status === ATTENTION_NONE) {
+    if (!previous) return null;
+    await clearAttentionForTab(tabId);
+    await updateAttentionBadge();
+    return null;
+  }
+  const entry = {
+    status,
+    kind: detected?.kind || null,
+    reason: reasonText(status, detected),
+    detected_at: new Date().toISOString(),
+  };
+  await setAttentionForTab(tabId, entry);
+  await updateAttentionBadge();
+  if (previous?.status !== status) {
+    emitExtensionEvent({ kind: "attention", event: "tab_marked", tab_id: tabId, attention: status, note: entry.reason });
+    await notifyAttention(tabId, entry);
+  }
+  return entry;
+}
+
+// Sound and journal notifications for a newly marked tab.
+const ATTENTION_SOUND_THROTTLE_MS = 5_000;
+const attentionSoundPlayedAt = new Map();
+
+async function ensureOffscreenDocument() {
+  if (!globalThis.chrome?.offscreen?.createDocument) return false;
+  try {
+    const granted = await chrome.permissions.contains({ permissions: ["offscreen"] });
+    if (!granted) return false;
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+      documentUrls: [chrome.runtime.getURL("offscreen.html")],
+    });
+    if (!contexts?.length) {
+      await chrome.offscreen.createDocument({
+        url: "offscreen.html",
+        reasons: ["AUDIO_PLAYBACK"],
+        justification: "Play a short alert sound when a tab needs a human check.",
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function playAttentionSound(tabId, soundId) {
+  const last = attentionSoundPlayedAt.get(tabId) || 0;
+  if (Date.now() - last < ATTENTION_SOUND_THROTTLE_MS) return false;
+  if (!await ensureOffscreenDocument()) return false;
+  try {
+    await chrome.runtime.sendMessage({ type: "pi-browser-bridge:play-sound", sound_id: soundId });
+    attentionSoundPlayedAt.set(tabId, Date.now());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function emitExtensionEvent(event) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+  try {
+    socket.send(JSON.stringify({ type: "event", event: { ...event, ts: Date.now() } }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function notifyAttention(tabId, entry) {
+  const settings = await readAgentSettings();
+  let sound = false;
+  if (settings.sound_enabled !== false) sound = await playAttentionSound(tabId, settings.sound_id || "chime");
+  return { tab_id: tabId, status: entry?.status || ATTENTION_NONE, sound };
 }
 
 function redactedUrl(value) {
@@ -645,7 +1037,7 @@ async function getPiWorkspace(workspaceId) {
   return group;
 }
 
-function tabSummary(tab, groupsById) {
+function tabSummary(tab, groupsById, attention) {
   const group = groupsById.get(tab.groupId);
   return {
     id: tab.id,
@@ -655,6 +1047,7 @@ function tabSummary(tab, groupsById) {
     pinned: Boolean(tab.pinned),
     window_id: tab.windowId,
     index: tab.index,
+    ...attentionFields(attention),
     workspace_id: group?.title?.startsWith(WORKSPACE_PREFIX) ? group.id : null,
     group_title: group?.title?.startsWith(WORKSPACE_PREFIX) ? group.title : null,
     group_color: group?.title?.startsWith(WORKSPACE_PREFIX) ? group.color : null,
@@ -805,12 +1198,18 @@ function safeDownloadFilename(value, mimeType = "") {
 }
 
 async function executeCommand(command, params) {
+  await assertTabAllowed(command, params);
   if (ADVANCED_COMMANDS.has(command)) {
     return executeAdvancedCommand(command, params, { getTab, executeInTab, withDebugger, handleJavaScriptDialog, waitForDownload, downloadSummary, createHandoffWaiter });
   }
   switch (command) {
     case "get_status":
       return status();
+    case "configure_agent": {
+      const patch = params.settings && typeof params.settings === "object" ? params.settings : params;
+      const settings = await writeAgentSettings(patch);
+      return { settings, applied: true };
+    }
     case "upload_file": {
       const tab = await getTab(params.tab_id);
       return await uploadFile(tab, params);
@@ -886,18 +1285,48 @@ async function executeCommand(command, params) {
       }
       return downloadSummary(await downloadPromise);
     }
+    case "get_selection": {
+      const tab = await getTab(params.tab_id);
+      const map = await readStoredMap(SELECTION_STORAGE_KEY);
+      const selection = map[String(tab.id)] || null;
+      const stale = !selection || isStale(selection, { id: tab.id, url: tab.url || "" });
+      return {
+        text: selection ? String(selection.text || "") : "",
+        tab_id: tab.id,
+        url: redactedUrl(tab.url),
+        captured_at: selection?.captured_at || null,
+        stale: Boolean(stale),
+      };
+    }
+    case "get_pending_action": {
+      const state = await readQueueState();
+      const taken = takeAction(state);
+      await writeQueueState(taken.state);
+      await updateQuickActionBadge();
+      if (!taken.action) return { action: null, state: "empty" };
+      return {
+        action: taken.action.action,
+        text: taken.action.text,
+        tab_id: taken.action.tab_id,
+        url: taken.action.url,
+        created_at: taken.action.created_at,
+        state: taken.action.state,
+      };
+    }
     case "get_active_tab": {
       const tab = await getTab(params.tab_id);
-      return { id: tab.id, title: tab.title || "", url: redactedUrl(tab.url), active: Boolean(tab.active) };
+      const attention = await getAttentionForTab(tab.id);
+      return { id: tab.id, title: tab.title || "", url: redactedUrl(tab.url), active: Boolean(tab.active), ...attentionFields(attention) };
     }
     case "list_tabs": {
       const current = await getTab();
-      const [tabs, groups] = await Promise.all([
+      const [tabs, groups, attentionMap] = await Promise.all([
         chrome.tabs.query({ windowId: current.windowId }),
         chrome.tabGroups.query({ windowId: current.windowId }),
+        readAttentionMap(),
       ]);
       const groupsById = new Map(groups.map((group) => [group.id, group]));
-      return { window_id: current.windowId, tabs: tabs.map((tab) => tabSummary(tab, groupsById)) };
+      return { window_id: current.windowId, tabs: tabs.map((tab) => tabSummary(tab, groupsById, attentionMap[String(tab.id)])) };
     }
     case "list_workspaces": {
       const current = await getTab();
@@ -1003,7 +1432,9 @@ async function executeCommand(command, params) {
     }
     case "read_page": {
       const tab = await getTab(params.tab_id);
-      return await readPage(tab.id, textLimit(params.max_length));
+      const page = await readPage(tab.id, textLimit(params.max_length));
+      await inspectTabAttention(tab.id);
+      return page;
     }
     case "list_page_assets": {
       const tab = await getTab(params.tab_id);
@@ -1064,7 +1495,7 @@ async function executeCommand(command, params) {
     }
     case "get_page_info": {
       const tab = await getTab(params.tab_id);
-      return await executeInTab(tab.id, () => ({
+      const info = await executeInTab(tab.id, () => ({
         title: document.title,
         url: `${location.origin}${location.pathname}`,
         ready_state: document.readyState,
@@ -1082,6 +1513,8 @@ async function executeCommand(command, params) {
           })),
         })),
       }));
+      await inspectTabAttention(tab.id);
+      return info;
     }
     case "get_accessibility_tree": {
       const tab = await getTab(params.tab_id);
@@ -1330,6 +1763,18 @@ async function waitForComplete(tabId, timeoutMs) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === "pi-browser-bridge:selection") {
+    const tabId = sender.tab?.id;
+    if (Number.isInteger(tabId)) {
+      void storeSelection(tabId, {
+        text: String(message.text || "").slice(0, MAX_SELECTION_CHARS),
+        url: message.url,
+        captured_at: message.captured_at,
+      });
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
   if (message?.type === "pi-browser-bridge:handoff-result") {
     const pending = handoffWaiters.get(message.handoff_id);
     if (!pending || message.tab_id !== pending.tabId || (sender.tab?.id !== undefined && sender.tab.id !== pending.tabId)) {
@@ -1341,6 +1786,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false });
       return false;
     }
+    emitExtensionEvent({ kind: "attention", event: "human_responded", tab_id: message.tab_id, note: `The user answered the handoff prompt (${result.action}).` });
     pending.finish(result);
     sendResponse({ ok: true });
     return false;
@@ -1377,7 +1823,17 @@ chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === RECONNECT_ALARM) connect();
 });
-chrome.runtime.onInstalled.addListener(connect);
-chrome.runtime.onStartup.addListener(connect);
+if (globalThis.chrome?.contextMenus?.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => { void handleQuickActionMenu(info, tab); });
+}
+chrome.runtime.onInstalled.addListener(() => {
+  connect();
+  void installQuickActionMenus();
+});
+chrome.runtime.onStartup.addListener(() => {
+  connect();
+  void installQuickActionMenus();
+});
 initAdvancedCapabilities();
+void installQuickActionMenus();
 connect();

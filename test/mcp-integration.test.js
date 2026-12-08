@@ -233,6 +233,9 @@ test("Pi MCP server exposes browser tools and routes advanced calls to the paire
   assert.ok(names.includes("screencast"));
   assert.ok(names.includes("lighthouse"));
   assert.ok(names.includes("heap_snapshot"));
+  assert.ok(names.includes("get_selection"));
+  assert.ok(names.includes("get_pending_action"));
+  assert.ok(names.includes("configure_agent"));
 
   extension = new WebSocket(`ws://127.0.0.1:${port}/bridge`, { origin: `chrome-extension://${extensionId}` });
   await once(extension, "open");
@@ -360,6 +363,35 @@ test("Pi MCP server exposes browser tools and routes advanced calls to the paire
   extension.send(JSON.stringify({ type: "result", id: checkbox.id, data: { filled: 1, fields: [{ selector: "#terms", checked: true }] } }));
   const checkboxResult = await checkboxCall;
   assert.match(checkboxResult.result.content[0].text, /checked/);
+
+  const selectionCommandPromise = nextSocketMessage(extension);
+  const selectionCall = mcp.request("tools/call", { name: "get_selection", arguments: { profile_id: profileId, tab_id: 17 } });
+  const selectionCommand = await selectionCommandPromise;
+  assert.equal(selectionCommand.command, "get_selection");
+  assert.deepEqual(selectionCommand.params, { tab_id: 17 });
+  extension.send(JSON.stringify({ type: "result", id: selectionCommand.id, data: { text: "selected text", tab_id: 17, url: "https://example.com/", captured_at: 1_700_000_000_000, stale: false } }));
+  const selectionResult = JSON.parse((await selectionCall).result.content[0].text);
+  assert.equal(selectionResult.text, "selected text");
+  assert.equal(selectionResult.stale, false);
+
+  const pendingCommandPromise = nextSocketMessage(extension);
+  const pendingCall = mcp.request("tools/call", { name: "get_pending_action", arguments: { profile_id: profileId } });
+  const pendingCommand = await pendingCommandPromise;
+  assert.equal(pendingCommand.command, "get_pending_action");
+  assert.deepEqual(pendingCommand.params, {});
+  extension.send(JSON.stringify({ type: "result", id: pendingCommand.id, data: { action: null, state: "empty" } }));
+  const pendingResult = JSON.parse((await pendingCall).result.content[0].text);
+  assert.equal(pendingResult.action, null);
+  assert.equal(pendingResult.state, "empty");
+
+  const configureCommandPromise = nextSocketMessage(extension);
+  const configureCall = mcp.request("tools/call", { name: "configure_agent", arguments: { profile_id: profileId, sound_enabled: true, journal_detail: "detailed" } });
+  const configureCommand = await configureCommandPromise;
+  assert.equal(configureCommand.command, "configure_agent");
+  assert.deepEqual(configureCommand.params, { sound_enabled: true, journal_detail: "detailed" });
+  extension.send(JSON.stringify({ type: "result", id: configureCommand.id, data: { applied: true, settings: { sound_enabled: true, sound_id: "chime", antibot_behavior: "pause_and_ask", journal_detail: "detailed", status_colors: true } } }));
+  const configureResult = JSON.parse((await configureCall).result.content[0].text);
+  assert.equal(configureResult.settings.journal_detail, "detailed");
 
   const workspaceCommandPromise = nextSocketMessage(extension);
   const workspaceCall = mcp.request("tools/call", {

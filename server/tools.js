@@ -353,6 +353,34 @@ export function registerBrowserTools(server, broker) {
     return { content: [{ type: "image", data: result.image, mimeType: result.mime_type || "image/jpeg" }] };
   });
 
+  server.registerTool("get_selection", {
+    description: "Read the text the user selected in the selected tab. Returns the selection, the tab it belongs to, and a stale flag when the selection no longer matches the page.",
+    inputSchema: withProfile({ tab_id: z.number().int().optional() }),
+    annotations: readonlyAnnotations(),
+  }, async (args) => text(await browserRequest(broker, "get_selection", args)));
+
+  server.registerTool("get_pending_action", {
+    description: "Take the next queued quick action from the Chrome context menu (Explain/Translate selection). Returns {action: null, state: \"empty\"} when the queue is empty; taking a request marks it as taken.",
+    inputSchema: withProfile(),
+    annotations: actionAnnotations(),
+  }, async (args) => text(await browserRequest(broker, "get_pending_action", args)));
+
+  server.registerTool("configure_agent", {
+    description: "Set the browser agent behaviour: sound alerts on a human-check tab (sound_enabled, sound_id), what to do on an anti-bot page (antibot_behavior: pause_and_ask | slow_down | stop), journal depth (journal_detail: snippets | detailed), and status colours. Only the given fields change.",
+    inputSchema: withProfile({
+      sound_enabled: z.boolean().optional(),
+      sound_id: z.enum(["chime", "ping", "alert"]).optional(),
+      antibot_behavior: z.enum(["pause_and_ask", "slow_down", "stop"]).optional(),
+      journal_detail: z.enum(["snippets", "detailed"]).optional(),
+      status_colors: z.boolean().optional(),
+    }),
+    annotations: actionAnnotations(),
+  }, async (args) => {
+    const { profile_id, ...settings } = args;
+    if (typeof broker.setJournalDetail === "function" && settings.journal_detail) broker.setJournalDetail(settings.journal_detail);
+    return text(await browserRequest(broker, "configure_agent", settings, { profileId: profile_id }));
+  });
+
   server.registerTool("reset_pairing", {
     description: "Forget the remembered Chrome extension ID and disconnect all Chrome profiles so the extension can pair again. Use only when intentionally replacing the extension.",
     inputSchema: {},

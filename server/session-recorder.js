@@ -44,31 +44,132 @@ function safeName(value) {
   return value;
 }
 
+function snippetFromResult(result) {
+  if (!result || typeof result !== "object") return null;
+  const snippet = {};
+  if (typeof result.title === "string" && result.title) snippet.title = result.title.slice(0, 200);
+  const url = typeof result.url === "string" ? result.url : typeof result.page_url === "string" ? result.page_url : null;
+  if (url) snippet.url = url.slice(0, 2_048);
+  if (typeof result.snapshot_id === "string") snippet.snapshot_id = result.snapshot_id.slice(0, 100);
+  return Object.keys(snippet).length ? snippet : null;
+}
+
 export function createSessionRecorder(broker) {
   const directory = recorderDirectory();
   let active = null;
   let writeChain = Promise.resolve();
   let steps = 0;
+  let journalDetail = "snippets";
   const originalRequest = broker.request.bind(broker);
+
+  // Detailed mode: store an accessibility snapshot and a screenshot next to the journal.
+  // Full page HTML and page text are never written.
+  async function writeDetailedArtifacts(recording, step, params, profileId) {
+    const tabId = Number.isInteger(params?.tab_id) ? params.tab_id : null;
+    if (tabId === null) return null;
+    const artifacts = {};
+    const artifactDirectory = join(directory, `${recording.name}-artifacts`);
+    try {
+      await mkdir(artifactDirectory, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") await chmod(artifactDirectory, 0o700).catch(() => {});
+    } catch {
+      return null;
+    }
+    try {
+      const tree = await originalRequest("get_accessibility_tree", { tab_id: tabId, offset: 0, limit: 200 }, { profileId, timeoutMs: 20_000 });
+      const fileName = `step-${step}-ax.json`;
+      await writeFile(join(artifactDirectory, fileName), `${JSON.stringify({
+        snapshot_id: typeof tree?.snapshot_id === "string" ? tree.snapshot_id : null,
+        title: typeof tree?.title === "string" ? tree.title.slice(0, 200) : null,
+        url: typeof tree?.url === "string" ? tree.url.slice(0, 2_048) : null,
+        nodes: Array.isArray(tree?.nodes) ? tree.nodes : [],
+      })}\n`, { encoding: "utf8", mode: 0o600 });
+      artifacts.accessibility_tree = `${recording.name}-artifacts/${fileName}`;
+    } catch {
+      // A missing accessibility snapshot must not break the journal.
+    }
+    try {
+      const shot = await originalRequest("screenshot", { tab_id: tabId }, { profileId, timeoutMs: 20_000 });
+      if (shot?.image) {
+        const fileName = `step-${step}.jpg`;
+        await writeFile(join(artifactDirectory, fileName), Buffer.from(shot.image, "base64"), { mode: 0o600 });
+        artifacts.screenshot = `${recording.name}-artifacts/${fileName}`;
+      }
+    } catch {
+      // Screenshots are refused for background tabs; the step is still recorded.
+    }
+    return Object.keys(artifacts).length ? artifacts : null;
+  }
 
   const wrappedBroker = {
     getStatus: (...args) => broker.getStatus(...args),
     listProfiles: (...args) => broker.listProfiles(...args),
     resetPairing: (...args) => broker.resetPairing(...args),
+    setJournalDetail: (detail) => { journalDetail = detail === "detailed" ? "detailed" : "snippets"; return journalDetail; },
+    getJournalDetail: () => journalDetail,
     request: async (command, params = {}, options = {}) => {
-      const result = await originalRequest(command, params, options);
-      if (active) {
-        const safe = sanitizeParams(command, params);
-        if (safe) {
-          const line = `${JSON.stringify({ command, params: safe, profile_id: options.profileId || null })}\n`;
-          const path = active.path;
-          steps++;
-          writeChain = writeChain.then(() => appendFile(path, line, { encoding: "utf8", mode: 0o600 })).catch(() => {});
+      let result = null;
+      let failure = null;
+      try {
+        result = await originalRequest(command, params, options);
+        return result;
+      } catch (error) {
+        failure = error;
+        throw error;
+      } finally {
+        if (active) {
+          const safe = sanitizeParams(command, params);
+          if (safe) {
+            steps++;
+            const step = steps;
+            const message = failure ? String(failure?.message || failure) : null;
+            const outcome = !failure ? "ok" : message?.includes("requires_human") ? "blocked" : "error";
+            const entry = {
+              kind: "command",
+              version: 1,
+              ts: Date.now(),
+              command,
+              params: safe,
+              profile_id: options.profileId || null,
+              outcome,
+            };
+            if (message) entry.error = message.slice(0, 500);
+            const snippet = outcome === "ok" ? snippetFromResult(result) : null;
+            if (snippet) entry.snippet = snippet;
+            const recording = active;
+            const path = recording.path;
+            writeChain = writeChain.then(async () => {
+              if (journalDetail === "detailed") {
+                const artifacts = await writeDetailedArtifacts(recording, step, params, options.profileId);
+                if (artifacts) entry.artifacts = artifacts;
+              }
+              await appendFile(path, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
+            }).catch(() => {});
+          }
         }
       }
-      return result;
     },
   };
+
+  // Attention and quick-action events pushed by the Chrome extension.
+  const unsubscribe = typeof broker.onEvent === "function"
+    ? broker.onEvent((event) => {
+      if (!active || !event || typeof event !== "object") return;
+      const entry = {
+        kind: event.kind === "action" ? "action" : "attention",
+        version: 1,
+        ts: typeof event.ts === "number" ? event.ts : Date.now(),
+        event: typeof event.event === "string" ? event.event.slice(0, 60) : null,
+        tab_id: Number.isInteger(event.tab_id) ? event.tab_id : null,
+        attention: typeof event.attention === "string" ? event.attention.slice(0, 60) : null,
+        note: typeof event.note === "string" ? event.note.slice(0, 500) : null,
+        action: typeof event.action === "string" ? event.action.slice(0, 60) : null,
+        profile_id: typeof event.profile_id === "string" ? event.profile_id : null,
+      };
+      const path = active.path;
+      writeChain = writeChain.then(() => appendFile(path, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 })).catch(() => {});
+    })
+    : null;
 
   async function control(action, input = {}) {
     if (action === "list") {
@@ -128,5 +229,5 @@ export function createSessionRecorder(broker) {
     throw new Error("action must be start, stop, list, replay, or delete");
   }
 
-  return { broker: wrappedBroker, control };
+  return { broker: wrappedBroker, control, unsubscribe };
 }

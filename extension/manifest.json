@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Pi Bridge",
-  "version": "0.9.0",
+  "version": "0.9.2",
   "description": "Chrome bridge for the Pi coding agent on this computer.",
   "homepage_url": "https://github.com/GHChrisSu/pi-browser-bridge",
   "minimum_chrome_version": "120",
   "permissions": [
     "alarms",
+    "contextMenus",
     "scripting",
     "tabs",
     "tabGroups",
@@ -32,6 +33,14 @@
     "service_worker": "service-worker.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content/selection.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
   "action": {
     "default_title": "Pi Bridge",
     "default_popup": "popup.html",

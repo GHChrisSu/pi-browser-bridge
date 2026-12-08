@@ -15,6 +15,8 @@ The default broker scope follows the Pi agent directory: sessions that share `~/
 
 The broker starts when the first MCP adapter connects. Later adapters reuse its health-checked endpoint instead of binding another server. By default, the broker remains available after MCP clients disconnect, so the Chrome extension does not show a false disconnect during normal Pi idle periods. Set `PI_BROWSER_BRIDGE_IDLE_TIMEOUT_MS` to a value from `1000` to `86400000` to opt into idle shutdown; set it to `0` to keep the broker alive until stopped. Stopping one Pi session closes only that session's MCP connection; other sessions and Chrome profile sockets remain connected.
 
+If the broker goes away while an MCP adapter is still running (idle shutdown, crash, restart), the adapter reconnects on its own: the next browser call re-runs the health check, starts the broker again when needed, and retries with backoff for up to 20 seconds. Calls that were in flight when the connection dropped fail with a disconnect error and must be repeated; the adapter process itself stays up.
+
 ## Pairing and profile routing
 
 Each Chrome profile stores a random profile ID and optional user-selected label in extension storage. The browser supplies its `chrome-extension://<id>` origin during the `/bridge` WebSocket handshake. The broker pins the extension ID in `~/.pi/agent/state/pi-browser-bridge/extension.json`, accepts reconnects from that ID, and registers each profile ID to its own socket. A different extension ID is refused until a Pi user explicitly calls `reset_pairing` while intentionally replacing the extension.
